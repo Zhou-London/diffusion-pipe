@@ -234,14 +234,12 @@ def clip_grad_norm_(parameters, max_norm, norm_type=2, mpu=None):
             dist.all_reduce(total_norm, op=dist.ReduceOp.MAX, group=mpu.get_model_parallel_group())
     else:
         total_norm = 0
-        for p in parameters:
-            if mpu is not None:
-                if (mpu.get_model_parallel_rank() == 0) or deepspeed.runtime.utils.is_model_parallel_parameter(p):
-                    param_norm = p.grad.data.detach().float().norm(norm_type)
-                    all_norms.append(param_norm)
-            else:
-                param_norm = p.grad.data.detach().float().norm(norm_type)
-                all_norms.append(param_norm)
+        norm_parameters = parameters
+        if mpu is not None and mpu.get_model_parallel_rank() != 0:
+            norm_parameters = [p for p in parameters if deepspeed.runtime.utils.is_model_parallel_parameter(p)]
+        # Batches the norm computation into one call.
+        if len(norm_parameters) > 0:
+            all_norms = torch._foreach_norm([p.grad for p in norm_parameters], norm_type, dtype=torch.float32)
         if len(all_norms) > 0:
             total_norm = torch.stack(all_norms).square().sum().float()
         else:
@@ -267,9 +265,31 @@ def clip_grad_norm_(parameters, max_norm, norm_type=2, mpu=None):
     clip_coef = max_norm / (total_norm + 1e-6)
     tmp_tensor = torch.tensor([1.0], device=clip_coef.device)
     clip_coef = torch.min(tmp_tensor, clip_coef)
-    for p in parameters:
-        p.grad.data.mul_(clip_coef)
+    # Scales all the grads in one batched call.
+    if len(parameters) > 0:
+        torch._foreach_mul_([p.grad for p in parameters], clip_coef.item())
     return total_norm
+
+
+# Caches the trainable parameters of the engine.
+def trainable_parameters(engine):
+    if not hasattr(engine, '_trainable_parameters'):
+        engine._trainable_parameters = [p for p in engine.module.parameters() if p.requires_grad]
+    return engine._trainable_parameters
+
+
+def zero_grad(self):
+    for p in trainable_parameters(self):
+        p.grad = None
+
+
+def exec_reduce_grads(self):
+    if self.mpu.get_data_parallel_world_size() > 1:
+        return PipelineEngine._exec_reduce_grads(self)
+    # Fills in a zero grad for every trainable parameter that didn't get one, so the optimizer still steps it.
+    for p in trainable_parameters(self):
+        if p.grad is None:
+            p.grad = torch.zeros_like(p)
 
 
 def copy_args_to_cpu_if_needed(self, *args, **kwargs):
@@ -452,7 +472,13 @@ def apply_patches():
     deepspeed.runtime.engine.DeepSpeedEngine._broadcast_model = broadcast_model
 
     # Don't fail if there are no trainable parameters on a stage.
-    deepspeed.runtime.engine.DeepSpeedEngine.clip_fp32_gradients = lambda self: clip_grad_norm_(parameters=self.module.parameters(), max_norm=self.gradient_clipping(), mpu=self.mpu)
+    deepspeed.runtime.engine.DeepSpeedEngine.clip_fp32_gradients = lambda self: clip_grad_norm_(parameters=trainable_parameters(self), max_norm=self.gradient_clipping(), mpu=self.mpu)
+
+    # Clears grads without walking the module tree.
+    deepspeed.runtime.engine.DeepSpeedEngine.zero_grad = zero_grad
+
+    # Skips the gradient all_reduce when only one data parallel rank.
+    PipelineEngine._INSTRUCTION_MAP[ReduceGrads] = exec_reduce_grads
 
     # Fix pipeline_stages > 2 hanging before the first step (#511): the pooled recv buffers must be
     # reallocated when the requested dtype differs, otherwise int64 tensors in the inter-stage tuple
