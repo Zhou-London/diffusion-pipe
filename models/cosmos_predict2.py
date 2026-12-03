@@ -595,6 +595,8 @@ class LLMAdapterLayer(nn.Module):
         self.llm_adapter = llm_adapter
 
     @torch.autocast('cuda', dtype=AUTOCAST_DTYPE)
+    # Disables torch.compile for this layer
+    @torch.compiler.disable
     def forward(self, inputs):
         x_B_T_H_W_D, t_embedding_B_T_D, crossattn_emb, t5_input_ids, attn_mask, t5_attn_mask, rope_emb_L_1_1_D, adaln_lora_B_T_3D, timesteps_B_T = inputs
 
