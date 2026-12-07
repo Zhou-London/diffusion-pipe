@@ -25,13 +25,13 @@ class RMSNorm(nn.Module):
         self.variance_epsilon = eps
 
     def forward(self, hidden_states):
-        variance = hidden_states.to(torch.float32).pow(2).mean(-1, keepdim=True)
-        hidden_states = hidden_states * torch.rsqrt(variance + self.variance_epsilon)
-
-        if self.weight.dtype in [torch.float16, torch.bfloat16]:
-            hidden_states = hidden_states.to(self.weight.dtype)
-
-        return self.weight * hidden_states
+        out_dtype = self.weight.dtype if self.weight.dtype in (torch.float16, torch.bfloat16) else hidden_states.dtype
+        return F.rms_norm(
+            hidden_states.float(),
+            (hidden_states.shape[-1],),
+            self.weight.float(),
+            self.variance_epsilon,
+        ).to(out_dtype)
 
 
 def rotate_half(x):

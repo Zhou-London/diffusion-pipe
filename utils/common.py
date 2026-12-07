@@ -27,7 +27,7 @@ AUTOCAST_DTYPE = None
 
 
 def get_rank():
-    return dist.get_rank()
+    return dist.get_rank() if dist.is_initialized() else 0
 
 
 def is_main_process():

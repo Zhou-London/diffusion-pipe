@@ -198,7 +198,7 @@ def broadcast_model(self):
                 p.data = p.data.to(orig_device)
 
 
-def clip_grad_norm_(parameters, max_norm, norm_type=2, mpu=None):
+def clip_grad_norm_(parameters, max_norm, norm_type=2, mpu=None, precomputed_norm: Optional[Tensor] = None):
     """Clips gradient norm of an iterable of parameters.
 
     This has been adapted from Nvidia megatron. We add norm averaging
@@ -223,21 +223,24 @@ def clip_grad_norm_(parameters, max_norm, norm_type=2, mpu=None):
         parameters = [parameters]
     parameters = list(filter(lambda p: p.grad is not None, parameters))
     norm_type = float(norm_type)
-    all_norms = []
-    if norm_type == inf:
-        for p in parameters:
-            all_norms.append(p.grad.data.abs().max().float())
-        total_norm = torch.stack(all_norms).max()
+    mp_world_size = mpu.get_model_parallel_world_size() if mpu is not None else 1
+    if (
+        precomputed_norm is not None
+        and norm_type == 2.0
+        and mp_world_size == 1
+    ):
+        total_norm = precomputed_norm.reshape(1).to(get_accelerator().current_device_name(), dtype=torch.float32)
+    elif norm_type == inf:
+        all_norms = [p.grad.data.abs().max().float() for p in parameters]
+        total_norm = torch.stack(all_norms).max() if all_norms else get_accelerator().FloatTensor([0.0])
         total_norm = total_norm.to(get_accelerator().current_device_name())
-        # Take max across all GPUs.
-        if mpu is not None:
+        if mp_world_size > 1:
             dist.all_reduce(total_norm, op=dist.ReduceOp.MAX, group=mpu.get_model_parallel_group())
     else:
-        total_norm = 0
+        all_norms = []
         norm_parameters = parameters
         if mpu is not None and mpu.get_model_parallel_rank() != 0:
             norm_parameters = [p for p in parameters if deepspeed.runtime.utils.is_model_parallel_parameter(p)]
-        # Batches the norm computation into one call.
         if len(norm_parameters) > 0:
             all_norms = torch._foreach_norm([p.grad for p in norm_parameters], norm_type, dtype=torch.float32)
         if len(all_norms) > 0:
@@ -245,29 +248,23 @@ def clip_grad_norm_(parameters, max_norm, norm_type=2, mpu=None):
         else:
             total_norm = get_accelerator().FloatTensor([0.0])
         total_norm = total_norm.to(get_accelerator().current_device_name())
-        # Sum across all model parallel GPUs.
-        if mpu is not None:
+        if mp_world_size > 1:
             dist.all_reduce(total_norm, op=dist.ReduceOp.SUM, group=mpu.get_model_parallel_group())
         total_norm = total_norm.pow(1. / norm_type)
 
     # Need to average total_norm across different GPUs due to the presence of moe params
     pg = groups._get_data_parallel_group()
-    scaled_norm = total_norm * 1.0 / float(dist.get_world_size(group=pg))
-    scaled_norm_tensor = scaled_norm
-
-    dist.all_reduce(scaled_norm_tensor, group=pg)
-    total_norm = scaled_norm_tensor
+    dp_world_size = dist.get_world_size(group=pg) if pg is not None else 1
+    if dp_world_size > 1:
+        scaled_norm_tensor = total_norm * (1.0 / float(dp_world_size))
+        dist.all_reduce(scaled_norm_tensor, group=pg)
+        total_norm = scaled_norm_tensor
     # Change this from the original Deepspeed code.
     if len(parameters) > 0:
         total_norm = total_norm.to(parameters[0].device)
-
-    max_norm = torch.tensor([float(max_norm)], device=total_norm.device)
-    clip_coef = max_norm / (total_norm + 1e-6)
-    tmp_tensor = torch.tensor([1.0], device=clip_coef.device)
-    clip_coef = torch.min(tmp_tensor, clip_coef)
-    # Scales all the grads in one batched call.
-    if len(parameters) > 0:
-        torch._foreach_mul_([p.grad for p in parameters], clip_coef.item())
+        # Keep clip_coef as a 0-D device tensor to avoid a synchronous clip_coef.item() GPU->CPU stall.
+        clip_coef = torch.clamp_max(float(max_norm) / (total_norm.squeeze() + 1e-6), 1.0)
+        torch._foreach_mul_([p.grad for p in parameters], clip_coef)
     return total_norm
 
 
@@ -472,7 +469,12 @@ def apply_patches():
     deepspeed.runtime.engine.DeepSpeedEngine._broadcast_model = broadcast_model
 
     # Don't fail if there are no trainable parameters on a stage.
-    deepspeed.runtime.engine.DeepSpeedEngine.clip_fp32_gradients = lambda self: clip_grad_norm_(parameters=trainable_parameters(self), max_norm=self.gradient_clipping(), mpu=self.mpu)
+    deepspeed.runtime.engine.DeepSpeedEngine.clip_fp32_gradients = lambda self: clip_grad_norm_(
+        parameters=trainable_parameters(self),
+        max_norm=self.gradient_clipping(),
+        mpu=self.mpu,
+        precomputed_norm=getattr(self, '_loralake_total_grad_norm', None),
+    )
 
     # Clears grads without walking the module tree.
     deepspeed.runtime.engine.DeepSpeedEngine.zero_grad = zero_grad

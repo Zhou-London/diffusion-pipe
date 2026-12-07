@@ -98,7 +98,9 @@ def set_config_defaults(config):
 
     config.setdefault('pipeline_stages', 1)
     config.setdefault('activation_checkpointing', False)
+    config.setdefault('activation_checkpoint_interval', 1)
     config.setdefault('reentrant_activation_checkpointing', False)
+    config.setdefault('compile_dynamic', True)
     if config['activation_checkpointing'] == 'unsloth':
         config['reentrant_activation_checkpointing'] = True
     config.setdefault('warmup_steps', 0)
@@ -597,21 +599,39 @@ if __name__ == '__main__':
     additional_pipeline_module_kwargs = {}
     activation_checkpointing = config['activation_checkpointing']
     if activation_checkpointing:
+        ckpt_interval = max(int(config.get('activation_checkpoint_interval', 1)), 1)
         if activation_checkpointing == True:
             # TODO: block swapping doesn't work with Deepspeed non-reentrant checkpoint, but PyTorch native one is fine. Some
             # weights end up on CPU where they shouldn't. Why? Are we giving anything up by not using the Deepspeed implementation?
             #checkpoint_func = deepspeed.checkpointing.non_reentrant_checkpoint
             from functools import partial
             checkpoint_func = partial(torch.utils.checkpoint.checkpoint, use_reentrant=config['reentrant_activation_checkpointing'])
+        elif activation_checkpointing == 'selective':
+            from utils.sac import make_selective_checkpoint
+            checkpoint_func = make_selective_checkpoint(use_reentrant=config['reentrant_activation_checkpointing'])
         elif activation_checkpointing == 'unsloth':
             checkpoint_func = unsloth_checkpoint
         else:
             raise NotImplementedError(f'activation_checkpointing={activation_checkpointing} is not implemented')
-        additional_pipeline_module_kwargs.update({
-            'activation_checkpoint_interval': 1,
-            'checkpointable_layers': model.checkpointable_layers,
-            'activation_checkpoint_func': checkpoint_func,
-        })
+
+        if (
+            activation_checkpointing in (True, 'selective')
+            and not config['reentrant_activation_checkpointing']
+            and not config.get('blocks_to_swap', 0)
+        ):
+            from utils.sac import wrap_layers_with_checkpointing
+            wrap_layers_with_checkpointing(
+                layers,
+                model.checkpointable_layers,
+                checkpoint_func,
+                interval=ckpt_interval,
+            )
+        else:
+            additional_pipeline_module_kwargs.update({
+                'activation_checkpoint_interval': ckpt_interval,
+                'checkpointable_layers': model.checkpointable_layers,
+                'activation_checkpoint_func': checkpoint_func,
+            })
 
     num_stages = config.get('pipeline_stages', 1)
     partition_method=config.get('partition_method', 'parameters')
@@ -629,7 +649,21 @@ if __name__ == '__main__':
     parameters_to_train = [p for p in pipeline_model.parameters() if p.requires_grad]
 
     if config['compile']:
-        pipeline_model.compile(dynamic=True)
+        compile_dynamic = bool(config.get('compile_dynamic', True))
+        if compile_dynamic:
+            pipeline_model.compile(dynamic=True)
+        else:
+            import torch._dynamo
+            torch._dynamo.config.cache_size_limit = max(torch._dynamo.config.cache_size_limit, 128)
+            if hasattr(torch._dynamo.config, 'accumulated_cache_size_limit'):
+                torch._dynamo.config.accumulated_cache_size_limit = max(
+                    torch._dynamo.config.accumulated_cache_size_limit, 512
+                )
+            ckpt_names = set(getattr(model, 'checkpointable_layers', ()))
+            for layer in pipeline_model.forward_funcs:
+                if isinstance(layer, nn.Module):
+                    is_block = layer.__class__.__name__ in ckpt_names
+                    layer.compile(dynamic=not is_block)
 
     model_engine, optimizer, _, _ = deepspeed.initialize(
         args=args,
@@ -826,6 +860,7 @@ if __name__ == '__main__':
         return klass(param_groups, *args, **kwargs)
 
     model_engine._configure_optimizer(get_optimizer, parameters_to_train)
+    parameters_to_train = [p for p in parameters_to_train if p.requires_grad]
     optimizer = model_engine.optimizer
 
     model.model_engine = model_engine

@@ -1390,7 +1390,7 @@ class PipelineDataLoader:
             sampler = None
         self.dataloader = torch.utils.data.DataLoader(
             self.dataset,
-            pin_memory=False,
+            pin_memory=torch.cuda.is_available(),
             batch_size=None,
             sampler=sampler,
             num_workers=self.num_dataloader_workers,
@@ -1438,6 +1438,8 @@ class PipelineDataLoader:
     # know the current epoch.
     def sync_epoch(self):
         process_group = dist.get_world_group()
+        if dist.get_world_size(process_group) <= 1:
+            return
         result = [None] * dist.get_world_size(process_group)
         torch.distributed.all_gather_object(result, self.epoch, group=process_group)
         max_epoch = -1

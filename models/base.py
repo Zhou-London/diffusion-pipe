@@ -21,6 +21,9 @@ from diffusers import FlowMatchEulerDiscreteScheduler
 from tqdm import tqdm
 
 from utils.common import is_main_process, VIDEO_EXTENSIONS, round_to_nearest_multiple, round_down_to_multiple, AUTOCAST_DTYPE, empty_cuda_cache
+if not torch.cuda.is_available():
+    from comfy.cli_args import args as _comfy_args
+    _comfy_args.cpu = True
 import comfy.utils
 import comfy.sd
 import comfy.sd1_clip
@@ -283,7 +286,12 @@ class CommonPipeline:
         return sorted(target_modules)
 
     def configure_adapter(self, target_model, adapter_config):
-        target_modules = self.get_target_modules(target_model, adapter_config.get('exclude_modules'))
+        raw_exclude = adapter_config.get('exclude_modules', None)
+        target_modules = self.get_target_modules(target_model, raw_exclude)
+        if isinstance(raw_exclude, (list, tuple)):
+            exclude_for_peft = '|'.join(f'.*(?:{p}).*' for p in raw_exclude) if raw_exclude else None
+        else:
+            exclude_for_peft = raw_exclude
 
         adapter_type = adapter_config['type']
         if adapter_type == 'lora':
@@ -293,7 +301,7 @@ class CommonPipeline:
                 lora_dropout=adapter_config['dropout'],
                 bias='none',
                 target_modules=target_modules,
-                exclude_modules=adapter_config.get('exclude_modules', None),
+                exclude_modules=exclude_for_peft,
             )
         elif adapter_type == 'lokr':
             peft_config = peft.LoKrConfig(
@@ -302,7 +310,7 @@ class CommonPipeline:
                 alpha=adapter_config['alpha'],
                 rank_dropout=adapter_config['rank_dropout'],
                 target_modules=target_modules,
-                exclude_modules=adapter_config.get('exclude_modules', None),
+                exclude_modules=exclude_for_peft,
             )
         else:
             raise NotImplementedError(f'Adapter type {adapter_type} is not implemented')

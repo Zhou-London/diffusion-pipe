@@ -20,8 +20,8 @@ class ParameterEMA:
     def __init__(self, parameters, decay: float):
         self.decay = float(decay)
         self.num_updates = 0
-        self.shadow = {
-            p.original_name: p.detach().to(device='cpu', dtype=torch.float32).clone()
+        self.shadow: dict[str, torch.Tensor] = {
+            p.original_name: p.detach().to(dtype=torch.float32).clone()
             for p in parameters
             if p.requires_grad and hasattr(p, 'original_name')
         }
@@ -31,15 +31,31 @@ class ParameterEMA:
         self.num_updates += 1
         decay = min(self.decay, (1.0 + self.num_updates) / (10.0 + self.num_updates))
         one_minus_decay = 1.0 - decay
+        grouped_shadows: dict[tuple[torch.device, torch.dtype], list[torch.Tensor]] = {}
+        grouped_params: dict[tuple[torch.device, torch.dtype], list[torch.Tensor]] = {}
         for p in parameters:
-            if p.requires_grad and hasattr(p, 'original_name') and p.original_name in self.shadow:
-                self.shadow[p.original_name].mul_(decay).add_(
-                    p.detach().to(device='cpu', dtype=torch.float32),
-                    alpha=one_minus_decay,
-                )
+            if not (p.requires_grad and hasattr(p, 'original_name')):
+                continue
+            shadow_buf = self.shadow.get(p.original_name)
+            if shadow_buf is None:
+                continue
+            p_detached = p.detach()
+            if shadow_buf.device != p_detached.device:
+                shadow_buf = shadow_buf.to(device=p_detached.device, dtype=torch.float32)
+                self.shadow[p.original_name] = shadow_buf
+            key = (shadow_buf.device, p_detached.dtype)
+            grouped_shadows.setdefault(key, []).append(shadow_buf)
+            grouped_params.setdefault(key, []).append(p_detached)
+        for key, shadows in grouped_shadows.items():
+            torch._foreach_mul_(shadows, decay)
+            torch._foreach_add_(shadows, grouped_params[key], alpha=one_minus_decay)
 
     def state_dict(self) -> dict:
-        return {'decay': self.decay, 'num_updates': self.num_updates, 'shadow': self.shadow}
+        return {
+            'decay': self.decay,
+            'num_updates': self.num_updates,
+            'shadow': {name: buf.detach().cpu() for name, buf in self.shadow.items()},
+        }
 
     def load_state_dict(self, state_dict: dict | None) -> None:
         if not state_dict:
@@ -47,7 +63,8 @@ class ParameterEMA:
         self.num_updates = int(state_dict.get('num_updates', 0))
         for name, tensor in state_dict.get('shadow', {}).items():
             if name in self.shadow:
-                self.shadow[name].copy_(tensor.to(device='cpu', dtype=torch.float32))
+                target = self.shadow[name]
+                target.copy_(tensor.to(device=target.device, dtype=torch.float32))
 
 
 last_checkpoint_time = None
@@ -112,8 +129,8 @@ class Saver:
                         else p.detach()
                     )
                     partial_state_dict[p.original_name.replace('.default', '').replace('.modules_to_save', '')] = tensor
-                    if 'save_dtype' in self.config:
-                        convert_state_dict_dtype(partial_state_dict, self.config['save_dtype'])
+            if 'save_dtype' in self.config:
+                convert_state_dict_dtype(partial_state_dict, self.config['save_dtype'])
             torch.save(partial_state_dict, tmp_dir / f'state_dict_{stage_id}.bin')
         dist.barrier()
         if dp_id == 0 and stage_id == 0:
@@ -193,12 +210,12 @@ class Saver:
         should_manually_quit = False
         save_signal_file = self.save_root / 'save'
         save_quit_signal_file = self.save_root / 'save_quit'
-        if save_signal_file.exists() and save_signal_file.is_file():
+        if os.path.isfile(save_signal_file):
             should_manually_save = True
             dist.barrier()
             if is_main_process():
                 os.remove(save_signal_file)
-        elif save_quit_signal_file.exists() and save_quit_signal_file.is_file():
+        elif os.path.isfile(save_quit_signal_file):
             should_manually_save = True
             should_manually_quit = True
             dist.barrier()

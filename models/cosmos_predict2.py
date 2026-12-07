@@ -24,7 +24,7 @@ from accelerate import init_empty_weights
 from accelerate.utils import set_module_tensor_to_device
 
 from models.base import BasePipeline, PreprocessMediaFile, make_contiguous
-from models.cosmos_predict2_modeling import MiniTrainDIT
+from models.cosmos_predict2_modeling import MiniTrainDIT, precompute_rope_cos_sin
 from utils.common import load_state_dict, AUTOCAST_DTYPE, is_main_process, iterate_safetensors
 from utils.offloading import ModelOffloader
 from models.wan.vae2_1 import WanVAE_
@@ -168,14 +168,29 @@ def get_dit_config(state_dict, key_prefix=''):
     return dit_config
 
 
-def _tokenize(tokenizer, prompts):
-    encoding = tokenizer(
-        prompts,
-        return_tensors="pt",
-        truncation=True,
-        padding="max_length",
-        max_length=512,
-    )
+def _tokenize(tokenizer, prompts, max_length: int = 512, pad_to_multiple_of: int | None = None):
+    if pad_to_multiple_of is None:
+        encoding = tokenizer(
+            prompts,
+            return_tensors="pt",
+            truncation=True,
+            padding="max_length",
+            max_length=max_length,
+        )
+    else:
+        encoding = tokenizer(
+            prompts,
+            return_tensors="pt",
+            truncation=True,
+            padding="longest",
+            pad_to_multiple_of=pad_to_multiple_of,
+            max_length=max_length,
+        )
+        if encoding.input_ids.shape[1] == 0:
+            pad_id = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else 0
+            bsz = len(prompts)
+            encoding["input_ids"] = torch.full((bsz, pad_to_multiple_of), pad_id, dtype=torch.long)
+            encoding["attention_mask"] = torch.zeros((bsz, pad_to_multiple_of), dtype=torch.long)
     mask = encoding.attention_mask
     empty_rows = mask.sum(dim=-1) == 0
     if empty_rows.any():
@@ -183,16 +198,29 @@ def _tokenize(tokenizer, prompts):
     return encoding
 
 
+def _active_bucket_len(mask: torch.Tensor, multiple: int = 32, max_length: int = 512) -> int:
+    active_cols = mask.any(dim=0).nonzero(as_tuple=False)
+    last_active = int(active_cols[-1].item()) + 1 if active_cols.numel() > 0 else 1
+    return min(max_length, max(multiple, ((last_active + multiple - 1) // multiple) * multiple))
+
+
 @torch.compiler.disable
+def _compute_text_embeddings_eager(text_encoder, input_ids, attn_mask):
+    input_ids = input_ids.to(text_encoder.device)
+    attn_mask = attn_mask.to(text_encoder.device)
+    outputs = text_encoder(input_ids=input_ids, attention_mask=attn_mask)
+    return outputs.last_hidden_state.masked_fill(~attn_mask.to(torch.bool).unsqueeze(-1), 0)
+
+
 def _compute_text_embeddings(text_encoder, input_ids, attn_mask, is_generic_llm=False):
+    if getattr(text_encoder, 'is_loaded_in_4bit', False) or getattr(text_encoder, 'is_loaded_in_8bit', False):
+        return _compute_text_embeddings_eager(text_encoder, input_ids, attn_mask)
     input_ids = input_ids.to(text_encoder.device)
     attn_mask = attn_mask.to(text_encoder.device)
 
     outputs = text_encoder(input_ids=input_ids, attention_mask=attn_mask)
     encoded_text = outputs.last_hidden_state
-    encoded_text[~attn_mask.bool()] = 0
-
-    return encoded_text
+    return encoded_text.masked_fill(~attn_mask.to(torch.bool).unsqueeze(-1), 0)
 
 
 class CosmosPredict2Pipeline(BasePipeline):
@@ -207,6 +235,13 @@ class CosmosPredict2Pipeline(BasePipeline):
     def __init__(self, config):
         self.config = config
         self.model_config = self.config['model']
+        base_lr = self.config.get('optimizer', {}).get('lr', None)
+        if (
+            self.model_config.get('llm_adapter_lr', base_lr) == 0
+            and not self.config.get('adapter', {}).get('init_from_existing')
+        ):
+            # Avoid attaching 42 dead zero-output LoRA modules to frozen LLMAdapter
+            self.adapter_target_modules = ['Block']
         self.offloader = ModelOffloader('dummy', [], 0, 0, True, torch.device('cuda'), False, debug=False)
         dtype = self.model_config['dtype']
         self.cache_text_embeddings = self.model_config.get('cache_text_embeddings', True)
@@ -322,9 +357,48 @@ class CosmosPredict2Pipeline(BasePipeline):
                 set_module_tensor_to_device(llm_adapter, name, device='cpu', dtype=dtype_to_use, value=llm_adapter_state_dict[name])
 
         self.transformer = transformer
+        for block in self.transformer.blocks:
+            block.cross_attn.cross_attn_pad_to = 512
         self.transformer.train()
         for name, p in self.transformer.named_parameters():
             p.original_name = name
+
+    def configure_adapter(self, adapter_config):
+        base_lr = self.config.get('optimizer', {}).get('lr', None)
+        if (
+            self.model_config.get('llm_adapter_lr', base_lr) == 0
+            and not adapter_config.get('init_from_existing')
+        ):
+            # Explicitly exclude `llm_adapter` because PEFT suffix-matches `blocks.0.self_attn.q_proj`
+            # against `llm_adapter.blocks.0.self_attn.q_proj` unless excluded!
+            excl = list(adapter_config.get('exclude_modules') or ())
+            if 'llm_adapter' not in excl:
+                excl.append('llm_adapter')
+            adapter_config = {**adapter_config, 'exclude_modules': excl}
+        super().configure_adapter(adapter_config)
+        # Freeze zero-lr parameter groups immediately so to_layers() and torch.compile() see exact requires_grad flags
+        base_lr = self.config.get('optimizer', {}).get('lr', None)
+        group_lrs = (
+            ('llm_adapter', self.model_config.get('llm_adapter_lr', base_lr)),
+            ('.self_attn', self.model_config.get('self_attn_lr', base_lr)),
+            ('.cross_attn', self.model_config.get('cross_attn_lr', base_lr)),
+            ('.mlp', self.model_config.get('mlp_lr', base_lr)),
+            ('.adaln_modulation', self.model_config.get('mod_lr', base_lr)),
+        )
+        for p in self.transformer.parameters():
+            if not p.requires_grad:
+                continue
+            name = getattr(p, 'original_name', '')
+            for key, lr in group_lrs:
+                if key in name:
+                    if lr == 0:
+                        p.requires_grad_(False)
+                    break
+            else:
+                if base_lr == 0:
+                    p.requires_grad_(False)
+        from utils.fused_lora import fuse_cosmos_blocks
+        fuse_cosmos_blocks(self.transformer, fp8_matmul=bool(self.model_config.get('fp8_matmul', False)))
 
     def get_vae(self):
         return self.vae.model
@@ -377,18 +451,32 @@ class CosmosPredict2Pipeline(BasePipeline):
     # t=0 and t=1, and 0.5 at t=0.5. So, the middle timesteps are downweighted slightly. I left out this weighting because I don't
     # see any justification or point to doing it. As such, everything here aligns with the other rectified flow models.
     def prepare_inputs(self, inputs, timestep_quantile=None):
-        latents = inputs['latents'].float()
+        raw_latents = inputs['latents']
         mask = inputs['mask']
 
+        trim_t5 = bool(self.config.get('compile_dynamic', True)) or not bool(self.config.get('compile', False))
         if self.cache_text_embeddings:
-            prompt_embeds_or_batch_encoding = (inputs['prompt_embeds'], inputs['attn_mask'], inputs['t5_input_ids'], inputs['t5_attn_mask'])
+            prompt_embeds, attn_mask, t5_input_ids, t5_attn_mask = (
+                inputs['prompt_embeds'],
+                inputs['attn_mask'],
+                inputs['t5_input_ids'],
+                inputs['t5_attn_mask'],
+            )
+            q_len = _active_bucket_len(attn_mask, 32, prompt_embeds.shape[1])
+            prompt_embeds = prompt_embeds[:, :q_len]
+            attn_mask = attn_mask[:, :q_len]
+            if trim_t5:
+                t5_len = _active_bucket_len(t5_attn_mask, 32, t5_input_ids.shape[1])
+                t5_input_ids = t5_input_ids[:, :t5_len]
+                t5_attn_mask = t5_attn_mask[:, :t5_len]
+            prompt_embeds_or_batch_encoding = (prompt_embeds, attn_mask, t5_input_ids, t5_attn_mask)
         else:
             captions = inputs['caption']
-            batch_encoding = _tokenize(self.tokenizer, captions)
-            t5_batch_encoding = _tokenize(self.t5_tokenizer, captions)
+            batch_encoding = _tokenize(self.tokenizer, captions, pad_to_multiple_of=32)
+            t5_batch_encoding = _tokenize(self.t5_tokenizer, captions, pad_to_multiple_of=32 if trim_t5 else None)
             prompt_embeds_or_batch_encoding = (batch_encoding.input_ids, batch_encoding.attention_mask, t5_batch_encoding.input_ids, t5_batch_encoding.attention_mask)
 
-        bs, channels, num_frames, h, w = latents.shape
+        bs, channels, num_frames, h, w = raw_latents.shape
 
         if mask is not None:
             mask = mask.unsqueeze(1)  # make mask (bs, 1, img_h, img_w)
@@ -405,9 +493,9 @@ class CosmosPredict2Pipeline(BasePipeline):
             raise NotImplementedError()
 
         if timestep_quantile is not None:
-            t = dist.icdf(torch.full((bs,), timestep_quantile, device=latents.device))
+            t = dist.icdf(torch.full((bs,), timestep_quantile))
         else:
-            t = dist.sample((bs,)).to(latents.device)
+            t = dist.sample((bs,))
 
         if timestep_sample_method == 'logit_normal':
             sigmoid_scale = self.model_config.get('sigmoid_scale', 1.0)
@@ -420,19 +508,35 @@ class CosmosPredict2Pipeline(BasePipeline):
         elif shift := self.model_config.get('shift', None):
             t = (t * shift) / (1 + (shift - 1) * t)
 
+        # On single-stage CUDA runs, transfer compact bf16 latents asynchronously before upcasting to fp32
+        # and sample Gaussian noise on GPU (4x less PCIe DMA, zero CPU Box-Muller RNG overhead).
+        # Keep 1D `t` on CPU so BatchRecorder can read `t.tolist()` without triggering a CUDA stream sync.
+        use_cuda_latents = (
+            int(self.config.get('pipeline_stages', 1)) == 1
+            and torch.cuda.is_available()
+        )
+        if use_cuda_latents:
+            latents = raw_latents.to(device='cuda', non_blocking=True).float()
+            t_expanded = t.to(device=latents.device, non_blocking=True).view(-1, 1, 1, 1, 1)
+            t_feature = t.view(-1, 1)
+        else:
+            latents = raw_latents.float()
+            t = t.to(latents.device)
+            t_expanded = t.view(-1, 1, 1, 1, 1)
+            t_feature = t.view(-1, 1)
+
         noise = torch.randn_like(latents)
-        t_expanded = t.view(-1, 1, 1, 1, 1)
         noisy_latents = (1 - t_expanded)*latents + t_expanded*noise
         target = noise - latents
-        t = t.view(-1, 1)
 
-        return (noisy_latents, t, *prompt_embeds_or_batch_encoding), (target, mask)
+        return (noisy_latents, t_feature, *prompt_embeds_or_batch_encoding), (target, mask)
 
     def to_layers(self):
         transformer = self.transformer
         text_encoder = None if self.cache_text_embeddings else self.text_encoder
+        pipeline_stages = int(self.config.get('pipeline_stages', 1))
         layers = [
-            InitialLayer(transformer, text_encoder, self.is_generic_llm),
+            InitialLayer(transformer, text_encoder, self.is_generic_llm, pipeline_stages=pipeline_stages),
             LLMAdapterLayer(transformer.llm_adapter if self.use_llm_adapter else None),
         ]
         for i, block in enumerate(transformer.blocks):
@@ -552,7 +656,7 @@ class CosmosPredict2Pipeline(BasePipeline):
 
 
 class InitialLayer(nn.Module):
-    def __init__(self, model, text_encoder, is_generic_llm):
+    def __init__(self, model, text_encoder, is_generic_llm, pipeline_stages: int = 1):
         super().__init__()
         self.x_embedder = model.x_embedder
         self.pos_embedder = model.pos_embedder
@@ -563,6 +667,7 @@ class InitialLayer(nn.Module):
         self.text_encoder = text_encoder
         self.model = [model]
         self.is_generic_llm = is_generic_llm
+        self.pipeline_stages = pipeline_stages
 
     @torch.autocast('cuda', dtype=AUTOCAST_DTYPE)
     def forward(self, inputs):
@@ -583,16 +688,23 @@ class InitialLayer(nn.Module):
         )
         assert extra_pos_emb_B_T_H_W_D_or_T_H_W_B_D is None
         assert rope_emb_L_1_1_D is not None
+        rope_dtype = AUTOCAST_DTYPE if x_B_T_H_W_D.is_cuda else x_B_T_H_W_D.dtype
+        rope_cos_sin = precompute_rope_cos_sin(rope_emb_L_1_1_D, rope_dtype)
 
         if timesteps_B_T.ndim == 1:
             timesteps_B_T = timesteps_B_T.unsqueeze(1)
         t_embedding_B_T_D, adaln_lora_B_T_3D = self.t_embedder(timesteps_B_T)
         t_embedding_B_T_D = self.t_embedding_norm(t_embedding_B_T_D)
 
-        outputs =  make_contiguous(x_B_T_H_W_D, t_embedding_B_T_D, crossattn_emb, t5_input_ids, attn_mask, t5_attn_mask, rope_emb_L_1_1_D, adaln_lora_B_T_3D, timesteps_B_T)
-        for tensor in outputs:
-            if torch.is_floating_point(tensor):
-                tensor.requires_grad_(True)
+        outputs = make_contiguous(x_B_T_H_W_D, t_embedding_B_T_D, crossattn_emb, t5_input_ids, attn_mask, t5_attn_mask, rope_cos_sin, adaln_lora_B_T_3D, timesteps_B_T)
+        if self.pipeline_stages > 1:
+            for tensor in outputs:
+                if torch.is_floating_point(tensor):
+                    tensor.requires_grad_(True)
+        elif torch.is_grad_enabled() and not outputs[0].requires_grad:
+            # Ensure x_B_T_H_W_D carries requires_grad=True so activation checkpointing on Block_0 engages;
+            # leave frozen conditioning tensors (crossattn_emb, rope_cos_sin, t_embedding, timesteps) detached.
+            outputs[0].requires_grad_(True)
         return outputs
 
 
@@ -602,19 +714,21 @@ class LLMAdapterLayer(nn.Module):
         self.llm_adapter = llm_adapter
 
     @torch.autocast('cuda', dtype=AUTOCAST_DTYPE)
-    # Disables torch.compile for this layer
-    @torch.compiler.disable
     def forward(self, inputs):
         x_B_T_H_W_D, t_embedding_B_T_D, crossattn_emb, t5_input_ids, attn_mask, t5_attn_mask, rope_emb_L_1_1_D, adaln_lora_B_T_3D, timesteps_B_T = inputs
 
         if self.llm_adapter is not None:
-            crossattn_emb = self.llm_adapter(
-                source_hidden_states=crossattn_emb,
-                target_input_ids=t5_input_ids,
-                target_attention_mask=t5_attn_mask,
-                source_attention_mask=attn_mask,
+            grad_needed = torch.is_grad_enabled() and (
+                crossattn_emb.requires_grad or any(p.requires_grad for p in self.llm_adapter.parameters())
             )
-            crossattn_emb[~t5_attn_mask.bool()] = 0
+            with torch.set_grad_enabled(grad_needed):
+                crossattn_emb = self.llm_adapter(
+                    source_hidden_states=crossattn_emb,
+                    target_input_ids=t5_input_ids,
+                    target_attention_mask=t5_attn_mask,
+                    source_attention_mask=attn_mask,
+                )
+                crossattn_emb = crossattn_emb.masked_fill(~t5_attn_mask.to(torch.bool).unsqueeze(-1), 0)
 
         return make_contiguous(x_B_T_H_W_D, t_embedding_B_T_D, crossattn_emb, rope_emb_L_1_1_D, adaln_lora_B_T_3D, timesteps_B_T)
 
