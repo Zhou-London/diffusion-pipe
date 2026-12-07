@@ -48,43 +48,86 @@ def _quantize_activation_rowwise_fp8(x_2d: torch.Tensor) -> tuple[torch.Tensor, 
     return x_fp8, scale
 
 
-def _fp8_rowwise_mm(
-    a_2d: torch.Tensor,
-    w_fp8_n_k: torch.Tensor,
-    scale_w_1_n: torch.Tensor,
-    out_dtype: torch.dtype,
+_DTYPE_TO_CODE: dict[torch.dtype, int] = {
+    torch.bfloat16: 0,
+    torch.float16: 1,
+    torch.float32: 2,
+}
+_CODE_TO_DTYPE: dict[int, torch.dtype] = {
+    0: torch.bfloat16,
+    1: torch.float16,
+    2: torch.float32,
+}
+
+
+@torch.library.custom_op("loralake::fp8_gemm", mutates_args=())
+def _fp8_gemm_op(
+    x_2d: torch.Tensor,
+    x_fp8: torch.Tensor,
+    scale_x: torch.Tensor,
+    w_fp8_fwd: torch.Tensor,
+    scale_w_fwd: torch.Tensor,
+    w_fp8_bwd: torch.Tensor,
+    scale_w_bwd: torch.Tensor,
+    out_dtype_code: int,
 ) -> torch.Tensor:
-    m, k = a_2d.shape
-    n = w_fp8_n_k.shape[0]
-    if (
-        a_2d.is_cuda
-        and m >= 16
-        and (m % 16 == 0)
-        and (k % 16 == 0)
-        and (n % 16 == 0)
-        and out_dtype in (torch.bfloat16, torch.float16, torch.float32)
-    ):
-        a_fp8, scale_a = _quantize_activation_rowwise_fp8(a_2d)
-        return torch._scaled_mm(
-            a_fp8,
-            w_fp8_n_k.t(),
-            scale_a=scale_a,
-            scale_b=scale_w_1_n,
-            out_dtype=out_dtype,
-            use_fast_accum=True,
-        )
-    # CPU or unaligned-M fallback: exact simulated rowwise + channelwise FP8 matmul
-    a_fp8, scale_a = _quantize_activation_rowwise_fp8(a_2d)
-    a_deq = a_fp8.float() * scale_a
-    w_deq = w_fp8_n_k.float() * scale_w_1_n.t()
-    return F.linear(a_deq, w_deq).to(out_dtype)
+    out_dtype = _CODE_TO_DTYPE[out_dtype_code]
+    return torch._scaled_mm(
+        x_fp8,
+        w_fp8_fwd.t(),
+        scale_a=scale_x,
+        scale_b=scale_w_fwd,
+        out_dtype=out_dtype,
+        use_fast_accum=True,
+    )
 
 
-class _ScaledFp8LinearFn(torch.autograd.Function):
+@_fp8_gemm_op.register_fake
+def _fp8_gemm_fake(
+    x_2d: torch.Tensor,
+    x_fp8: torch.Tensor,
+    scale_x: torch.Tensor,
+    w_fp8_fwd: torch.Tensor,
+    scale_w_fwd: torch.Tensor,
+    w_fp8_bwd: torch.Tensor,
+    scale_w_bwd: torch.Tensor,
+    out_dtype_code: int,
+) -> torch.Tensor:
+    out_dtype = _CODE_TO_DTYPE[out_dtype_code]
+    return x_2d.new_empty((x_2d.shape[0], w_fp8_fwd.shape[0]), dtype=out_dtype)
+
+
+def _fp8_gemm_setup_context(ctx, inputs, output) -> None:
+    x_2d, _x_fp8, _scale_x, _wf, _sf, w_fp8_bwd, scale_w_bwd, _code = inputs
+    ctx.save_for_backward(w_fp8_bwd, scale_w_bwd)
+    ctx.x_dtype = x_2d.dtype
+
+
+def _fp8_gemm_backward(ctx, grad_2d: torch.Tensor):
+    w_fp8_bwd, scale_w_bwd = ctx.saved_tensors
+    grad_dtype = ctx.x_dtype if ctx.x_dtype in _DTYPE_TO_CODE else torch.bfloat16
+    g_fp8, scale_g = _quantize_activation_rowwise_fp8(grad_2d.contiguous())
+    dx_2d = torch._scaled_mm(
+        g_fp8,
+        w_fp8_bwd.t(),
+        scale_a=scale_g,
+        scale_b=scale_w_bwd,
+        out_dtype=grad_dtype,
+        use_fast_accum=True,
+    )
+    if dx_2d.dtype != ctx.x_dtype:
+        dx_2d = dx_2d.to(ctx.x_dtype)
+    return dx_2d, None, None, None, None, None, None, None
+
+
+_fp8_gemm_op.register_autograd(_fp8_gemm_backward, setup_context=_fp8_gemm_setup_context)
+
+
+class _SimScaledFp8Matmul2D(torch.autograd.Function):
     @staticmethod
     def forward(
         ctx,
-        x: torch.Tensor,
+        x_2d: torch.Tensor,
         w_fp8_fwd: torch.Tensor,
         scale_w_fwd: torch.Tensor,
         w_fp8_bwd: torch.Tensor,
@@ -92,22 +135,51 @@ class _ScaledFp8LinearFn(torch.autograd.Function):
         out_dtype: torch.dtype,
     ) -> torch.Tensor:
         ctx.save_for_backward(w_fp8_bwd, scale_w_bwd)
-        ctx.x_dtype = x.dtype
-        orig_shape = x.shape
-        x_2d = x.reshape(-1, orig_shape[-1])
-        out_2d = _fp8_rowwise_mm(x_2d, w_fp8_fwd, scale_w_fwd, out_dtype)
-        return out_2d.reshape(*orig_shape[:-1], w_fp8_fwd.shape[0])
+        ctx.x_dtype = x_2d.dtype
+        a_fp8, scale_a = _quantize_activation_rowwise_fp8(x_2d)
+        a_deq = a_fp8.float() * scale_a
+        w_deq = w_fp8_fwd.float() * scale_w_fwd.t()
+        return F.linear(a_deq, w_deq).to(out_dtype)
 
     @staticmethod
-    def backward(ctx, grad_output: torch.Tensor):
+    def backward(ctx, grad_2d: torch.Tensor):
         if not ctx.needs_input_grad[0]:
             return None, None, None, None, None, None
         w_fp8_bwd, scale_w_bwd = ctx.saved_tensors
-        orig_shape = grad_output.shape
-        grad_2d = grad_output.reshape(-1, orig_shape[-1])
-        grad_dtype = ctx.x_dtype if ctx.x_dtype in (torch.bfloat16, torch.float16, torch.float32) else torch.bfloat16
-        dx_2d = _fp8_rowwise_mm(grad_2d, w_fp8_bwd, scale_w_bwd, grad_dtype)
-        return dx_2d.reshape(*orig_shape[:-1], w_fp8_bwd.shape[0]).to(ctx.x_dtype), None, None, None, None, None
+        g_fp8, scale_g = _quantize_activation_rowwise_fp8(grad_2d)
+        g_deq = g_fp8.float() * scale_g
+        w_deq = w_fp8_bwd.float() * scale_w_bwd.t()
+        dx_2d = F.linear(g_deq, w_deq).to(ctx.x_dtype)
+        return dx_2d, None, None, None, None, None
+
+
+def _scaled_fp8_linear(
+    x: torch.Tensor,
+    w_fp8_fwd: torch.Tensor,
+    scale_w_fwd: torch.Tensor,
+    w_fp8_bwd: torch.Tensor,
+    scale_w_bwd: torch.Tensor,
+    out_dtype: torch.dtype,
+) -> torch.Tensor:
+    orig_shape = x.shape
+    x_2d = x.reshape(-1, orig_shape[-1])
+    m, k = x_2d.shape
+    n = w_fp8_fwd.shape[0]
+    code = _DTYPE_TO_CODE.get(out_dtype)
+    if (
+        x_2d.is_cuda
+        and code is not None
+        and m >= 16
+        and (m % 16 == 0)
+        and (k % 16 == 0)
+        and (n % 16 == 0)
+    ):
+        with torch.no_grad():
+            x_fp8, scale_x = _quantize_activation_rowwise_fp8(x_2d)
+        out_2d = _fp8_gemm_op(x_2d, x_fp8, scale_x, w_fp8_fwd, scale_w_fwd, w_fp8_bwd, scale_w_bwd, code)
+    else:
+        out_2d = _SimScaledFp8Matmul2D.apply(x_2d, w_fp8_fwd, scale_w_fwd, w_fp8_bwd, scale_w_bwd, out_dtype)
+    return out_2d.reshape(*orig_shape[:-1], n)
 
 
 def _resolve_linear_out_dtype(x: torch.Tensor, ref_dtype: torch.dtype) -> torch.dtype:
@@ -150,7 +222,7 @@ class Fp8FrozenLinear(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         out_dtype = _resolve_linear_out_dtype(x, self.orig_dtype)
-        return _ScaledFp8LinearFn.apply(
+        return _scaled_fp8_linear(
             x,
             self.w_fp8_fwd,
             self.scale_w_fwd,
@@ -283,7 +355,7 @@ class FusedParallelLinear(nn.Module):
     def forward_concat(self, x: torch.Tensor) -> torch.Tensor:
         if self.use_fp8:
             out_dtype = _resolve_linear_out_dtype(x, self.orig_dtype)
-            base_out = _ScaledFp8LinearFn.apply(
+            base_out = _scaled_fp8_linear(
                 x,
                 self.w_fp8_fwd,
                 self.scale_w_fwd,

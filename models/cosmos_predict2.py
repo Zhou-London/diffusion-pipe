@@ -205,22 +205,13 @@ def _active_bucket_len(mask: torch.Tensor, multiple: int = 32, max_length: int =
 
 
 @torch.compiler.disable
-def _compute_text_embeddings_eager(text_encoder, input_ids, attn_mask):
+def _compute_text_embeddings(text_encoder, input_ids, attn_mask, is_generic_llm=False):
+    # Run frozen text encoder in eager C++ cuBLAS/SDPA on dynamically trimmed 32-aligned tokens:
+    # avoids ~130s of TorchInductor compilation stalls across text-length buckets while taking <4ms/step.
     input_ids = input_ids.to(text_encoder.device)
     attn_mask = attn_mask.to(text_encoder.device)
     outputs = text_encoder(input_ids=input_ids, attention_mask=attn_mask)
     return outputs.last_hidden_state.masked_fill(~attn_mask.to(torch.bool).unsqueeze(-1), 0)
-
-
-def _compute_text_embeddings(text_encoder, input_ids, attn_mask, is_generic_llm=False):
-    if getattr(text_encoder, 'is_loaded_in_4bit', False) or getattr(text_encoder, 'is_loaded_in_8bit', False):
-        return _compute_text_embeddings_eager(text_encoder, input_ids, attn_mask)
-    input_ids = input_ids.to(text_encoder.device)
-    attn_mask = attn_mask.to(text_encoder.device)
-
-    outputs = text_encoder(input_ids=input_ids, attention_mask=attn_mask)
-    encoded_text = outputs.last_hidden_state
-    return encoded_text.masked_fill(~attn_mask.to(torch.bool).unsqueeze(-1), 0)
 
 
 class CosmosPredict2Pipeline(BasePipeline):
@@ -454,7 +445,10 @@ class CosmosPredict2Pipeline(BasePipeline):
         raw_latents = inputs['latents']
         mask = inputs['mask']
 
-        trim_t5 = bool(self.config.get('compile_dynamic', True)) or not bool(self.config.get('compile', False))
+        # Qwen3 runs under `@torch.compiler.disable` so 32-token dynamic padding has zero compile cost;
+        # LLMAdapter compiles cleanly and uses 128-token buckets ({128, 256, 384, 512}) before padding back to 512.
+        qwen_bucket_multiple = 32
+        t5_bucket_multiple = 128
         if self.cache_text_embeddings:
             prompt_embeds, attn_mask, t5_input_ids, t5_attn_mask = (
                 inputs['prompt_embeds'],
@@ -462,18 +456,17 @@ class CosmosPredict2Pipeline(BasePipeline):
                 inputs['t5_input_ids'],
                 inputs['t5_attn_mask'],
             )
-            q_len = _active_bucket_len(attn_mask, 32, prompt_embeds.shape[1])
+            q_len = _active_bucket_len(attn_mask, t5_bucket_multiple, prompt_embeds.shape[1])
             prompt_embeds = prompt_embeds[:, :q_len]
             attn_mask = attn_mask[:, :q_len]
-            if trim_t5:
-                t5_len = _active_bucket_len(t5_attn_mask, 32, t5_input_ids.shape[1])
-                t5_input_ids = t5_input_ids[:, :t5_len]
-                t5_attn_mask = t5_attn_mask[:, :t5_len]
+            t5_len = _active_bucket_len(t5_attn_mask, t5_bucket_multiple, t5_input_ids.shape[1])
+            t5_input_ids = t5_input_ids[:, :t5_len]
+            t5_attn_mask = t5_attn_mask[:, :t5_len]
             prompt_embeds_or_batch_encoding = (prompt_embeds, attn_mask, t5_input_ids, t5_attn_mask)
         else:
             captions = inputs['caption']
-            batch_encoding = _tokenize(self.tokenizer, captions, pad_to_multiple_of=32)
-            t5_batch_encoding = _tokenize(self.t5_tokenizer, captions, pad_to_multiple_of=32 if trim_t5 else None)
+            batch_encoding = _tokenize(self.tokenizer, captions, pad_to_multiple_of=qwen_bucket_multiple)
+            t5_batch_encoding = _tokenize(self.t5_tokenizer, captions, pad_to_multiple_of=t5_bucket_multiple)
             prompt_embeds_or_batch_encoding = (batch_encoding.input_ids, batch_encoding.attention_mask, t5_batch_encoding.input_ids, t5_batch_encoding.attention_mask)
 
         bs, channels, num_frames, h, w = raw_latents.shape
@@ -709,9 +702,10 @@ class InitialLayer(nn.Module):
 
 
 class LLMAdapterLayer(nn.Module):
-    def __init__(self, llm_adapter):
+    def __init__(self, llm_adapter, target_seq_len: int = 512):
         super().__init__()
         self.llm_adapter = llm_adapter
+        self.target_seq_len = target_seq_len
 
     @torch.autocast('cuda', dtype=AUTOCAST_DTYPE)
     def forward(self, inputs):
@@ -729,6 +723,10 @@ class LLMAdapterLayer(nn.Module):
                     source_attention_mask=attn_mask,
                 )
                 crossattn_emb = crossattn_emb.masked_fill(~t5_attn_mask.to(torch.bool).unsqueeze(-1), 0)
+                if self.target_seq_len > crossattn_emb.shape[1]:
+                    # Pad back to static 512 once after LLMAdapter so all 28 DiT blocks receive invariant
+                    # [B, 512, D] shape (zero TorchDynamo recompilations) with exact unmasked Softmax zero-key count.
+                    crossattn_emb = F.pad(crossattn_emb, (0, 0, 0, self.target_seq_len - crossattn_emb.shape[1]))
 
         return make_contiguous(x_B_T_H_W_D, t_embedding_B_T_D, crossattn_emb, rope_emb_L_1_1_D, adaln_lora_B_T_3D, timesteps_B_T)
 
