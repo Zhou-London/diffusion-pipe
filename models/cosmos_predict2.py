@@ -169,14 +169,21 @@ def get_dit_config(state_dict, key_prefix=''):
 
 
 def _tokenize(tokenizer, prompts):
-    return tokenizer(
+    encoding = tokenizer(
         prompts,
         return_tensors="pt",
         truncation=True,
         padding="max_length",
         max_length=512,
     )
+    mask = encoding.attention_mask
+    empty_rows = mask.sum(dim=-1) == 0
+    if empty_rows.any():
+        mask[empty_rows, 0] = 1
+    return encoding
 
+
+@torch.compiler.disable
 def _compute_text_embeddings(text_encoder, input_ids, attn_mask, is_generic_llm=False):
     input_ids = input_ids.to(text_encoder.device)
     attn_mask = attn_mask.to(text_encoder.device)
@@ -407,11 +414,11 @@ class CosmosPredict2Pipeline(BasePipeline):
             t = t * sigmoid_scale
             t = torch.sigmoid(t)
 
-        if shift := self.model_config.get('shift', None):
-            t = (t * shift) / (1 + (shift - 1) * t)
-        elif self.model_config.get('flux_shift', False):
+        if self.model_config.get('flux_shift', False):
             mu = get_lin_function(y1=0.5, y2=1.15)((h // 2) * (w // 2))
             t = time_shift(mu, 1.0, t)
+        elif shift := self.model_config.get('shift', None):
+            t = (t * shift) / (1 + (shift - 1) * t)
 
         noise = torch.randn_like(latents)
         t_expanded = t.view(-1, 1, 1, 1, 1)

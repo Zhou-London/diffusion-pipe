@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 import shutil
 import glob
 import time
+import math
 import random
 import json
 import inspect
@@ -288,6 +289,8 @@ if __name__ == '__main__':
     set_config_defaults(config)
     common.AUTOCAST_DTYPE = config['model']['dtype']
     dataset_util.UNCOND_FRACTION = config.get('uncond_fraction', 0.0)
+    if 'seed' in config:
+        dataset_util.EPOCH_SHUFFLE_SEED = int(config['seed'])
     if map_num_proc := config.get('map_num_proc', None):
         dataset_util.NUM_PROC = map_num_proc
 
@@ -855,19 +858,29 @@ if __name__ == '__main__':
     steps_per_epoch = len(train_dataloader) // model_engine.gradient_accumulation_steps()
 
     scheduler_type = config.get('lr_scheduler', 'constant')
+    warmup_steps = config['warmup_steps']
+    total_steps = config.get('max_steps') or (config['epochs'] * steps_per_epoch)
+    decay_steps = max(total_steps - warmup_steps, 1)
     if scheduler_type == 'constant':
         lr_scheduler = torch.optim.lr_scheduler.ConstantLR(optimizer, factor=1.0)
     elif scheduler_type == 'linear':
-        lr_scheduler = torch.optim.lr_scheduler.LinearLR(optimizer, start_factor=1.0, end_factor=0.0, total_iters=config['epochs'] * steps_per_epoch)
+        min_lr_ratio = float(config.get('min_lr_ratio', 0.0))
+        lr_scheduler = torch.optim.lr_scheduler.LinearLR(optimizer, start_factor=1.0, end_factor=min_lr_ratio, total_iters=decay_steps)
     elif scheduler_type == 'cosine':
-        lr_scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=config['epochs'] * steps_per_epoch, eta_min=1e-6)
+        min_lr_ratio = float(config.get('min_lr_ratio', 0.1))
+        lr_scheduler = torch.optim.lr_scheduler.LambdaLR(
+            optimizer,
+            lr_lambda=lambda s: min_lr_ratio + 0.5 * (1.0 - min_lr_ratio) * (1.0 + math.cos(math.pi * min(s, decay_steps) / decay_steps)),
+        )
     else:
         raise NotImplementedError(f'Unknown lr_scheduler: {scheduler_type}')
-    if config['warmup_steps'] > 0:
-        warmup_steps = config['warmup_steps']
+    if warmup_steps > 0:
         warmup_scheduler = torch.optim.lr_scheduler.LinearLR(optimizer, start_factor=1/warmup_steps, total_iters=warmup_steps)
         lr_scheduler = torch.optim.lr_scheduler.SequentialLR(optimizer, schedulers=[warmup_scheduler, lr_scheduler], milestones=[warmup_steps])
     model_engine.lr_scheduler = lr_scheduler
+
+    ema_decay = float(config.get('ema_decay', 0.0))
+    ema = utils.saver.ParameterEMA(parameters_to_train, ema_decay) if is_adapter and 0.0 < ema_decay < 1.0 else None
 
     step = 1
     examples = global_batch_size
@@ -889,6 +902,8 @@ if __name__ == '__main__':
             train_dataloader.epoch = client_state['custom_loader']['epoch']
         else:
             train_dataloader.load_state_dict(client_state['custom_loader'])
+        if ema is not None and not args.reset_optimizer:
+            ema.load_state_dict(client_state.get('ema'))
         step = client_state['step'] + 1
         if 'examples' in client_state:
             examples = client_state['examples'] + global_batch_size
@@ -910,7 +925,7 @@ if __name__ == '__main__':
 
     epoch = train_dataloader.epoch
     tb_writer = SummaryWriter(log_dir=run_dir) if is_main_process() else None
-    saver = utils.saver.Saver(args, config, is_adapter, run_dir, model, train_dataloader, model_engine, pipeline_model)
+    saver = utils.saver.Saver(args, config, is_adapter, run_dir, model, train_dataloader, model_engine, pipeline_model, ema=ema)
 
     disable_block_swap_for_eval = config.get('disable_block_swap_for_eval', False)
     if config['eval_before_first_step'] and not resume_from_checkpoint:
@@ -926,6 +941,8 @@ if __name__ == '__main__':
         model_engine.reset_activation_shape()
         iterator = get_data_iterator_for_step(train_dataloader, model_engine)
         loss = model_engine.train_batch(iterator).item()
+        if ema is not None and not getattr(optimizer, '_step_skipped', False):
+            ema.update(parameters_to_train)
         epoch_loss += loss
         num_steps += 1
         train_dataloader.sync_epoch()

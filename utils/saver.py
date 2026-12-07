@@ -16,6 +16,40 @@ def convert_state_dict_dtype(state_dict, dtype):
         state_dict[key] = v.to(device='cpu', dtype=dtype)
 
 
+class ParameterEMA:
+    def __init__(self, parameters, decay: float):
+        self.decay = float(decay)
+        self.num_updates = 0
+        self.shadow = {
+            p.original_name: p.detach().to(device='cpu', dtype=torch.float32).clone()
+            for p in parameters
+            if p.requires_grad and hasattr(p, 'original_name')
+        }
+
+    @torch.no_grad()
+    def update(self, parameters) -> None:
+        self.num_updates += 1
+        decay = min(self.decay, (1.0 + self.num_updates) / (10.0 + self.num_updates))
+        one_minus_decay = 1.0 - decay
+        for p in parameters:
+            if p.requires_grad and hasattr(p, 'original_name') and p.original_name in self.shadow:
+                self.shadow[p.original_name].mul_(decay).add_(
+                    p.detach().to(device='cpu', dtype=torch.float32),
+                    alpha=one_minus_decay,
+                )
+
+    def state_dict(self) -> dict:
+        return {'decay': self.decay, 'num_updates': self.num_updates, 'shadow': self.shadow}
+
+    def load_state_dict(self, state_dict: dict | None) -> None:
+        if not state_dict:
+            return
+        self.num_updates = int(state_dict.get('num_updates', 0))
+        for name, tensor in state_dict.get('shadow', {}).items():
+            if name in self.shadow:
+                self.shadow[name].copy_(tensor.to(device='cpu', dtype=torch.float32))
+
+
 last_checkpoint_time = None
 def need_to_checkpoint(config, epoch=None):
     global last_checkpoint_time
@@ -45,7 +79,7 @@ def need_to_checkpoint(config, epoch=None):
 
 
 class Saver:
-    def __init__(self, args, config, is_adapter, save_root, model, train_dataloader, model_engine, pipeline_model):
+    def __init__(self, args, config, is_adapter, save_root, model, train_dataloader, model_engine, pipeline_model, ema: ParameterEMA | None = None):
         self.args = args
         self.config = config
         self.is_adapter = is_adapter
@@ -54,6 +88,7 @@ class Saver:
         self.train_dataloader = train_dataloader
         self.model_engine = model_engine
         self.pipeline_model = pipeline_model
+        self.ema = ema
 
     def save_adapter(self, name):
         dp_id = self.model_engine.grid.get_data_parallel_rank()
@@ -71,7 +106,12 @@ class Saver:
                         logger.warning(f'WARNING: parameter {name} requires_grad but does not have original_name. Not saving it.')
                         continue
                     # TODO: maybe this needs to change if we ever have non-lora adapters?
-                    partial_state_dict[p.original_name.replace('.default', '').replace('.modules_to_save', '')] = p.detach()
+                    tensor = (
+                        self.ema.shadow[p.original_name]
+                        if self.ema is not None and p.original_name in self.ema.shadow
+                        else p.detach()
+                    )
+                    partial_state_dict[p.original_name.replace('.default', '').replace('.modules_to_save', '')] = tensor
                     if 'save_dtype' in self.config:
                         convert_state_dict_dtype(partial_state_dict, self.config['save_dtype'])
             torch.save(partial_state_dict, tmp_dir / f'state_dict_{stage_id}.bin')
@@ -116,13 +156,16 @@ class Saver:
             self.save_full_model(name)
 
     def save_checkpoint(self, step, examples):
+        client_state = {
+            'step': step,
+            'examples': examples,
+            'custom_loader': self.train_dataloader.state_dict(),
+        }
+        if self.ema is not None:
+            client_state['ema'] = self.ema.state_dict()
         self.model_engine.save_checkpoint(
             self.save_root,
-            client_state={
-                'step': step,
-                'examples': examples,
-                'custom_loader': self.train_dataloader.state_dict(),
-            },
+            client_state=client_state,
             save_latest=True,
             exclude_frozen_parameters=True
         )
@@ -166,7 +209,8 @@ class Saver:
             self.save_model(f'step{step}')
             saved = True
 
-        if need_to_checkpoint(self.config) or should_manually_save:
+        step_checkpoint = 'checkpoint_every_n_steps' in self.config and step % self.config['checkpoint_every_n_steps'] == 0
+        if step_checkpoint or need_to_checkpoint(self.config) or should_manually_save:
             self.save_checkpoint(step, examples)
             checkpointed = True
 

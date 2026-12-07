@@ -38,8 +38,12 @@ def make_contiguous(*values):
     return tuple(x.contiguous() if torch.is_tensor(x) else x for x in values)
 
 
+PORTRAIT_CROP_CENTERING = (0.5, 0.25)
+
+
 def convert_crop_and_resize(pil_img, width_and_height):
-    if pil_img.mode not in ['RGB', 'RGBA'] and 'transparency' in pil_img.info:
+    pil_img = ImageOps.exif_transpose(pil_img)
+    if pil_img.mode in ('LA', 'PA') or (pil_img.mode not in ['RGB', 'RGBA'] and 'transparency' in pil_img.info):
         pil_img = pil_img.convert('RGBA')
 
     # add white background for transparent images
@@ -50,7 +54,12 @@ def convert_crop_and_resize(pil_img, width_and_height):
     else:
         pil_img = pil_img.convert('RGB')
 
-    return ImageOps.fit(pil_img, width_and_height)
+    return ImageOps.fit(
+        pil_img,
+        width_and_height,
+        method=Image.Resampling.LANCZOS,
+        centering=PORTRAIT_CROP_CENTERING,
+    )
 
 
 class PreprocessMediaFile:
@@ -159,7 +168,7 @@ class PreprocessMediaFile:
                 audio = self.convert_audio_sample_rate(audio, sample_rate)
         else:
             num_frames = 1
-            pil_img = Image.open(filepath_or_file)
+            pil_img = ImageOps.exif_transpose(Image.open(filepath_or_file))
             height, width = pil_img.height, pil_img.width
             video = [pil_img]
 
@@ -259,18 +268,22 @@ class CommonPipeline:
             return {'latents': latents}
         return fn
 
-    def get_target_modules(self, target_model):
+    def get_target_modules(self, target_model, exclude_modules=None):
+        exclude = tuple(exclude_modules or ())
         target_modules = set()
         for name, module in target_model.named_modules():
             if module.__class__.__name__ not in self.adapter_target_modules:
                 continue
             for full_submodule_name, submodule in module.named_modules(prefix=name):
-                if isinstance(submodule, nn.Linear):
+                if isinstance(submodule, nn.Linear) and not any(
+                    pattern in full_submodule_name or re.search(pattern, full_submodule_name)
+                    for pattern in exclude
+                ):
                     target_modules.add(full_submodule_name)
-        return list(target_modules)
+        return sorted(target_modules)
 
     def configure_adapter(self, target_model, adapter_config):
-        target_modules = self.get_target_modules(target_model)
+        target_modules = self.get_target_modules(target_model, adapter_config.get('exclude_modules'))
 
         adapter_type = adapter_config['type']
         if adapter_type == 'lora':

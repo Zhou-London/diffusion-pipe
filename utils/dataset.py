@@ -26,6 +26,14 @@ from comfy_api.latest import InputImpl
 
 from utils.common import is_main_process, VIDEO_EXTENSIONS, round_to_nearest_multiple
 from utils.cache import Cache
+from utils.shuffling import (
+    CAPTION_PREFIXES_FILE,
+    EpochBatchSampler,
+    load_caption_prefixes,
+    shuffle_captions,
+    shuffle_dataset_for_epoch,
+    transform_caption,
+)
 import comfy.model_management as mm
 
 
@@ -36,6 +44,9 @@ CAPTIONS_JSON_FILE = 'captions.json'
 ROUND_DECIMAL_DIGITS = 3
 
 UNCOND_FRACTION = 0.0
+EPOCH_SHUFFLE_SEED = 0
+LATENT_PREPROCESS_FINGERPRINT = 'lanczos_top025'
+UNCOND_MIN_LENGTH_FINGERPRINT = 'min_length_1'
 
 
 def shuffle_with_seed(l, seed=None):
@@ -43,18 +54,6 @@ def shuffle_with_seed(l, seed=None):
     random.seed(seed)
     random.shuffle(l)
     random.setstate(rng_state)
-
-
-def shuffle_captions(captions: list[str], count: int = 0, delimiter: str = ', ', caption_prefix: str = '') -> list[str]:
-    if count == 0:
-        return [caption_prefix + c for c in captions]
-
-    def shuffle_caption(caption: str, delimiter: str = ", ") -> str:
-        split = caption.split(delimiter)
-        random.shuffle(split)
-        return delimiter.join(split)
-
-    return [caption_prefix + shuffle_caption(caption, delimiter) for caption in captions for _ in range(count)]
 
 
 def bucket_suffix(key):
@@ -228,6 +227,10 @@ class SizeBucketDataset:
         self.uncond_text_embeddings = []
         self.num_repeats = self.directory_config['num_repeats']
         self.shuffle_skip = max(directory_config.get('cache_shuffle_num', 0), 1) # Should be provided in DirectoryDataset
+        self.shuffle_tags = bool(directory_config.get('shuffle_tags', False))
+        self.tag_dropout = float(directory_config.get('tag_dropout', 0.0))
+        self.shuffle_delimiter = directory_dataset.shuffle_delimiter
+        self.caption_prefix_counts = directory_dataset.caption_prefix_counts
         if self.num_repeats <= 0:
             raise ValueError(f'num_repeats must be >0, was {self.num_repeats}')
 
@@ -238,6 +241,7 @@ class SizeBucketDataset:
             map_fn,
             self.cache_dir,
             cache_file_prefix='latents_',
+            new_fingerprint_args=[LATENT_PREPROCESS_FINGERPRINT],
             regenerate_cache=regenerate_cache,
             caching_batch_size=caching_batch_size,
         )
@@ -315,6 +319,7 @@ class SizeBucketDataset:
         use_uncond = UNCOND_FRACTION > 0 and random.random() < UNCOND_FRACTION
         if use_uncond:
             caption = ''
+            ret['image_spec'] = (None, None)
         else:
             if self.captions_dict:
                 spec = entry['image_spec']
@@ -326,6 +331,14 @@ class SizeBucketDataset:
                     caption = ''
             else:
                 caption = entry['caption']
+            if not self.text_embedding_datasets and (self.shuffle_tags or self.tag_dropout > 0.0):
+                caption = transform_caption(
+                    caption,
+                    prefix_count=self.caption_prefix_counts.get(caption, 0),
+                    shuffle=self.shuffle_tags,
+                    tag_dropout=self.tag_dropout,
+                    delimiter=self.shuffle_delimiter,
+                )
 
         for ds, uncond_ds in zip(self.text_embedding_datasets, self.uncond_text_embeddings):
             emb_dict = uncond_ds[0] if use_uncond else ds.get_text_embeddings(tuple(entry['image_spec']), entry['caption_number'])
@@ -475,6 +488,7 @@ class DirectoryDataset:
         self.directory_config['cache_shuffle_num'] = self.shuffle # Make accessible if it wasn't yet, for picking one out
         self.shuffle_delimiter = directory_config.get('cache_shuffle_delimiter', dataset_config.get('cache_shuffle_delimiter', ", "))
         self.path = Path(self.directory_config['path'])
+        self.caption_prefix_counts = load_caption_prefixes(self.path)
         self.mask_path = Path(self.directory_config['mask_path']) if 'mask_path' in self.directory_config else None
         self.control_path = Path(self.directory_config['control_path']) if 'control_path' in self.directory_config else None
         # For testing. Default if a mask is missing.
@@ -731,6 +745,7 @@ class DirectoryDataset:
     def _set_defaults(self, directory_config, dataset_config):
         directory_config.setdefault('enable_ar_bucket', dataset_config.get('enable_ar_bucket', False))
         directory_config.setdefault('shuffle_tags', dataset_config.get('shuffle_tags', False))
+        directory_config.setdefault('tag_dropout', dataset_config.get('tag_dropout', 0.0))
         directory_config.setdefault('caption_prefix', dataset_config.get('caption_prefix', ''))
         directory_config.setdefault('num_repeats', dataset_config.get('num_repeats', 1))
         directory_config.setdefault('shuffle_metadata', dataset_config.get('shuffle_metadata', True))
@@ -758,9 +773,13 @@ class DirectoryDataset:
                 else:
                     logger.warning(f'Cound not find caption for {image_file}. Using empty caption.')
                     captions = ['']
-            if self.directory_config['shuffle_tags'] and self.shuffle == 0: # backwards compatibility
-                self.shuffle = 1
-            captions = shuffle_captions(captions, self.shuffle, self.shuffle_delimiter, self.directory_config['caption_prefix'])
+            captions = shuffle_captions(
+                captions,
+                self.shuffle,
+                self.shuffle_delimiter,
+                self.directory_config['caption_prefix'],
+                self.caption_prefix_counts,
+            )
             if self.control_path:
                 empty_return['control_file'] = []
 
@@ -795,8 +814,9 @@ class DirectoryDataset:
                     assert self.framerate is not None, "Need model framerate but don't have it. This shouldn't happen. Is the framerate attribute on the model set?"
                     frames = int(source_frames * self.framerate / source_fps)
                 else:
-                    pil_img = Image.open(filepath_or_file)
-                    width, height = pil_img.size
+                    with Image.open(filepath_or_file) as pil_img:
+                        orientation = pil_img.getexif().get(0x0112, 1)
+                        width, height = (pil_img.height, pil_img.width) if orientation in (5, 6, 7, 8) else pil_img.size
                     frames = 1
             except Exception as e:
                 logger.warning(f'Media file {image_file} could not be opened. Skipping. The exception was: {e}')
@@ -914,6 +934,7 @@ class DirectoryDataset:
             map_fn,
             cache_dir=self.cache_dir,
             cache_file_prefix=f'uncond_text_embeddings_{i}_',
+            new_fingerprint_args=[UNCOND_MIN_LENGTH_FINGERPRINT],
             regenerate_cache=regenerate_cache,
         )
         self.uncond_dict = uncond_text_embeddings_ds[0]
@@ -995,7 +1016,13 @@ class Dataset:
 
     def __getitem__(self, idx):
         assert self.post_init_called
-        i, j = self.iteration_order[idx]
+        if isinstance(idx, tuple):
+            epoch, batch_idx = idx
+        else:
+            epoch, batch_idx = getattr(self, '_shuffled_epoch', 1), idx
+        if self.eval_quantile is None and getattr(self, '_shuffled_epoch', None) != epoch:
+            shuffle_dataset_for_epoch(self, EPOCH_SHUFFLE_SEED, epoch)
+        i, j = self.iteration_order[batch_idx]
         examples_for_this_dp_rank = self.buckets[i][j]
         batch = self._collate(examples_for_this_dp_rank)
         return batch
@@ -1355,7 +1382,9 @@ class PipelineDataLoader:
         return ret
 
     def _create_dataloader(self, skip_first_n_batches=None):
-        if skip_first_n_batches is not None:
+        if self.eval_quantile is None:
+            sampler = EpochBatchSampler(self, skip_first_n_batches or 0)
+        elif skip_first_n_batches is not None:
             sampler = SkipFirstNSampler(skip_first_n_batches, len(self.dataset))
         else:
             sampler = None
