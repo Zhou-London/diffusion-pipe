@@ -186,17 +186,14 @@ class PreprocessMediaFile:
         resize_wh = (width_rounded, height_rounded)
 
         if mask_filepath:
-            mask_img = Image.open(mask_filepath).convert('RGB')
-            img_hw = (height, width)
-            mask_hw = (mask_img.height, mask_img.width)
-            if mask_hw != img_hw:
-                raise ValueError(
-                    f'Mask shape {mask_hw} was not the same as image shape {img_hw}.\n'
-                    f'Image path: {spec[1]}\n'
-                    f'Mask path: {mask_filepath}'
-                )
-            mask_img = ImageOps.fit(mask_img, resize_wh)
-            mask = torchvision.transforms.functional.to_tensor(mask_img)[0].to(torch.float16)  # use first channel
+            mask_img = ImageOps.exif_transpose(Image.open(mask_filepath)).convert('L')
+            mask_img = ImageOps.fit(
+                mask_img,
+                resize_wh,
+                method=Image.Resampling.BILINEAR,
+                centering=PORTRAIT_CROP_CENTERING,
+            )
+            mask = torchvision.transforms.functional.to_tensor(mask_img)[0].to(torch.float16)
         else:
             mask = None
 

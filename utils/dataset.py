@@ -28,8 +28,10 @@ from utils.common import is_main_process, VIDEO_EXTENSIONS, round_to_nearest_mul
 from utils.cache import Cache
 from utils.shuffling import (
     CAPTION_PREFIXES_FILE,
+    CAPTION_PROTECTED_FILE,
     EpochBatchSampler,
     load_caption_prefixes,
+    load_caption_protected_tags,
     shuffle_captions,
     shuffle_dataset_for_epoch,
     transform_caption,
@@ -45,8 +47,9 @@ ROUND_DECIMAL_DIGITS = 3
 
 UNCOND_FRACTION = 0.0
 EPOCH_SHUFFLE_SEED = 0
-LATENT_PREPROCESS_FINGERPRINT = 'lanczos_top025'
+LATENT_PREPROCESS_FINGERPRINT = 'lanczos_top025_maskfit'
 UNCOND_MIN_LENGTH_FINGERPRINT = 'min_length_1'
+TEXT_TOKENIZE_FINGERPRINT = 'aligned_tag_boundary_512'
 
 
 def shuffle_with_seed(l, seed=None):
@@ -193,7 +196,7 @@ def _cache_text_embeddings(metadata_dataset, map_fn, i, cache_dir, regenerate_ca
         map_fn,
         cache_dir,
         cache_file_prefix=f'text_embeddings_{i}_',
-        new_fingerprint_args=[i],
+        new_fingerprint_args=[i, TEXT_TOKENIZE_FINGERPRINT],
         regenerate_cache=regenerate_cache,
         caching_batch_size=caching_batch_size,
     )
@@ -231,6 +234,7 @@ class SizeBucketDataset:
         self.tag_dropout = float(directory_config.get('tag_dropout', 0.0))
         self.shuffle_delimiter = directory_dataset.shuffle_delimiter
         self.caption_prefix_counts = directory_dataset.caption_prefix_counts
+        self.caption_protected_tags = directory_dataset.caption_protected_tags
         if self.num_repeats <= 0:
             raise ValueError(f'num_repeats must be >0, was {self.num_repeats}')
 
@@ -338,6 +342,7 @@ class SizeBucketDataset:
                     shuffle=self.shuffle_tags,
                     tag_dropout=self.tag_dropout,
                     delimiter=self.shuffle_delimiter,
+                    protected_tags=self.caption_protected_tags.get(caption, ()),
                 )
 
         for ds, uncond_ds in zip(self.text_embedding_datasets, self.uncond_text_embeddings):
@@ -489,6 +494,7 @@ class DirectoryDataset:
         self.shuffle_delimiter = directory_config.get('cache_shuffle_delimiter', dataset_config.get('cache_shuffle_delimiter', ", "))
         self.path = Path(self.directory_config['path'])
         self.caption_prefix_counts = load_caption_prefixes(self.path)
+        self.caption_protected_tags = load_caption_protected_tags(self.path)
         self.mask_path = Path(self.directory_config['mask_path']) if 'mask_path' in self.directory_config else None
         self.control_path = Path(self.directory_config['control_path']) if 'control_path' in self.directory_config else None
         # For testing. Default if a mask is missing.
@@ -677,7 +683,7 @@ class DirectoryDataset:
                         mask_files.append(str(self.default_mask_file))
                     else:
                         if self.mask_path is not None:
-                            logger.warning(f'No mask file was found for image {image_file}, not using mask.')
+                            logger.debug(f'No mask file was found for image {image_file}, not using mask.')
                         mask_files.append(None)
                     # control (e.g. Flux Kontext)
                     if self.control_path:

@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import random
 from collections import defaultdict
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -13,6 +13,21 @@ if TYPE_CHECKING:
     import numpy.typing as npt
 
 CAPTION_PREFIXES_FILE = ".caption_prefixes.json"
+CAPTION_PROTECTED_FILE = ".caption_protected.json"
+
+SPARSE_REGIME_SCALE = 4.0
+MAX_SPARSE_REGIME_PROB = 0.35
+SPARSE_DROP_PROB_CAP = 0.80
+
+
+def _sample_step_drop_probability(tag_dropout: float, rand: Callable[[], float]) -> float:
+    if tag_dropout <= 0.0:
+        return 0.0
+    sparse_regime_probability = min(MAX_SPARSE_REGIME_PROB, SPARSE_REGIME_SCALE * tag_dropout)
+    if rand() < sparse_regime_probability:
+        sparse_drop_ceiling = max(tag_dropout, SPARSE_DROP_PROB_CAP)
+        return tag_dropout + (sparse_drop_ceiling - tag_dropout) * rand()
+    return tag_dropout
 
 
 def load_caption_prefixes(directory: Path) -> dict[str, int]:
@@ -32,6 +47,23 @@ def load_caption_prefixes(directory: Path) -> dict[str, int]:
     }
 
 
+def load_caption_protected_tags(directory: Path) -> dict[str, frozenset[str]]:
+    protected_file = directory / CAPTION_PROTECTED_FILE
+    if not protected_file.is_file():
+        return {}
+    try:
+        loaded = json.loads(protected_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(loaded, dict):
+        return {}
+    return {
+        caption: frozenset(tag for tag in tags if isinstance(tag, str) and tag)
+        for caption, tags in loaded.items()
+        if isinstance(caption, str) and isinstance(tags, list) and tags
+    }
+
+
 def transform_caption(
     caption: str,
     prefix_count: int = 0,
@@ -40,6 +72,7 @@ def transform_caption(
     delimiter: str = ", ",
     caption_prefix: str = "",
     rng: random.Random | None = None,
+    protected_tags: Collection[str] = (),
 ) -> str:
     if not caption:
         return caption_prefix + caption
@@ -49,7 +82,9 @@ def transform_caption(
     rand = rng.random if rng is not None else random.random
     shuffle_fn = rng.shuffle if rng is not None else random.shuffle
     if tag_dropout > 0.0 and tail:
-        tail = [tag for tag in tail if rand() >= tag_dropout]
+        protected = set(protected_tags)
+        drop_prob = _sample_step_drop_probability(tag_dropout, rand)
+        tail = [tag for tag in tail if tag in protected or rand() >= drop_prob]
     if shuffle and len(tail) > 1:
         shuffle_fn(tail)
     return caption_prefix + delimiter.join([*head, *tail])

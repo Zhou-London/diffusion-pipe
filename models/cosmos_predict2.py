@@ -198,6 +198,70 @@ def _tokenize(tokenizer, prompts, max_length: int = 512, pad_to_multiple_of: int
     return encoding
 
 
+def _fits_within(text: str, primary_tokenizer, secondary_tokenizer, max_length: int) -> bool:
+    if len(primary_tokenizer.encode(text)) > max_length:
+        return False
+    if secondary_tokenizer is not primary_tokenizer and len(secondary_tokenizer.encode(text)) > max_length:
+        return False
+    return True
+
+
+def _trim_caption_to_tag_boundary(
+    prompt: str,
+    primary_tokenizer,
+    secondary_tokenizer,
+    max_length: int = 512,
+    delimiter: str = ", ",
+) -> str:
+    tags = prompt.split(delimiter)
+    if len(tags) <= 1 or _fits_within(prompt, primary_tokenizer, secondary_tokenizer, max_length):
+        return prompt
+    low, high = 1, len(tags) - 1
+    best = tags[0]
+    while low <= high:
+        mid = (low + high) // 2
+        candidate = delimiter.join(tags[:mid])
+        if _fits_within(candidate, primary_tokenizer, secondary_tokenizer, max_length):
+            best = candidate
+            low = mid + 1
+        else:
+            high = mid - 1
+    return best
+
+
+def _row_hit_max_length(encoding, max_length: int) -> torch.Tensor:
+    if encoding.input_ids.shape[1] < max_length:
+        return torch.zeros(encoding.input_ids.shape[0], dtype=torch.bool)
+    return encoding.attention_mask[:, max_length - 1] != 0
+
+
+def _tokenize_aligned_pair(
+    primary_tokenizer,
+    secondary_tokenizer,
+    prompts,
+    max_length: int = 512,
+    primary_pad_to_multiple_of: int | None = None,
+    secondary_pad_to_multiple_of: int | None = None,
+):
+    primary_enc = _tokenize(primary_tokenizer, prompts, max_length=max_length, pad_to_multiple_of=primary_pad_to_multiple_of)
+    secondary_enc = _tokenize(secondary_tokenizer, prompts, max_length=max_length, pad_to_multiple_of=secondary_pad_to_multiple_of)
+    at_limit = _row_hit_max_length(primary_enc, max_length) | _row_hit_max_length(secondary_enc, max_length)
+    if not bool(at_limit.any()):
+        return primary_enc, secondary_enc
+    trimmed = list(prompts)
+    changed = False
+    for idx in at_limit.nonzero(as_tuple=False).flatten().tolist():
+        updated = _trim_caption_to_tag_boundary(trimmed[idx], primary_tokenizer, secondary_tokenizer, max_length=max_length)
+        if updated != trimmed[idx]:
+            trimmed[idx] = updated
+            changed = True
+    if not changed:
+        return primary_enc, secondary_enc
+    primary_enc = _tokenize(primary_tokenizer, trimmed, max_length=max_length, pad_to_multiple_of=primary_pad_to_multiple_of)
+    secondary_enc = _tokenize(secondary_tokenizer, trimmed, max_length=max_length, pad_to_multiple_of=secondary_pad_to_multiple_of)
+    return primary_enc, secondary_enc
+
+
 def _active_bucket_len(mask: torch.Tensor, multiple: int = 32, max_length: int = 512) -> int:
     active_cols = mask.any(dim=0).nonzero(as_tuple=False)
     last_active = int(active_cols[-1].item()) + 1 if active_cols.numel() > 0 else 1
@@ -428,8 +492,7 @@ class CosmosPredict2Pipeline(BasePipeline):
     def get_call_text_encoder_fn(self, text_encoder):
         def fn(captions, is_video):
             # args are lists
-            batch_encoding = _tokenize(self.tokenizer, captions)
-            t5_batch_encoding = _tokenize(self.t5_tokenizer, captions)
+            batch_encoding, t5_batch_encoding = _tokenize_aligned_pair(self.tokenizer, self.t5_tokenizer, captions)
             encoded_text = _compute_text_embeddings(self.text_encoder, batch_encoding.input_ids, batch_encoding.attention_mask)
             return {'prompt_embeds': encoded_text, 'attn_mask': batch_encoding.attention_mask, 't5_input_ids': t5_batch_encoding.input_ids, 't5_attn_mask': t5_batch_encoding.attention_mask}
         return fn
@@ -465,8 +528,13 @@ class CosmosPredict2Pipeline(BasePipeline):
             prompt_embeds_or_batch_encoding = (prompt_embeds, attn_mask, t5_input_ids, t5_attn_mask)
         else:
             captions = inputs['caption']
-            batch_encoding = _tokenize(self.tokenizer, captions, pad_to_multiple_of=qwen_bucket_multiple)
-            t5_batch_encoding = _tokenize(self.t5_tokenizer, captions, pad_to_multiple_of=t5_bucket_multiple)
+            batch_encoding, t5_batch_encoding = _tokenize_aligned_pair(
+                self.tokenizer,
+                self.t5_tokenizer,
+                captions,
+                primary_pad_to_multiple_of=qwen_bucket_multiple,
+                secondary_pad_to_multiple_of=t5_bucket_multiple,
+            )
             prompt_embeds_or_batch_encoding = (batch_encoding.input_ids, batch_encoding.attention_mask, t5_batch_encoding.input_ids, t5_batch_encoding.attention_mask)
 
         bs, channels, num_frames, h, w = raw_latents.shape

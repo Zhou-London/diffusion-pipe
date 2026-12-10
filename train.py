@@ -599,27 +599,31 @@ if __name__ == '__main__':
     additional_pipeline_module_kwargs = {}
     activation_checkpointing = config['activation_checkpointing']
     if activation_checkpointing:
+        from utils.sac import is_selective_checkpointing, make_selective_checkpoint, parse_selective_checkpoint_level, wrap_layers_with_checkpointing
         ckpt_interval = max(int(config.get('activation_checkpoint_interval', 1)), 1)
-        if activation_checkpointing == True:
+        is_selective = is_selective_checkpointing(activation_checkpointing)
+        if activation_checkpointing is True:
             # TODO: block swapping doesn't work with Deepspeed non-reentrant checkpoint, but PyTorch native one is fine. Some
             # weights end up on CPU where they shouldn't. Why? Are we giving anything up by not using the Deepspeed implementation?
             #checkpoint_func = deepspeed.checkpointing.non_reentrant_checkpoint
             from functools import partial
             checkpoint_func = partial(torch.utils.checkpoint.checkpoint, use_reentrant=config['reentrant_activation_checkpointing'])
-        elif activation_checkpointing == 'selective':
-            from utils.sac import make_selective_checkpoint
-            checkpoint_func = make_selective_checkpoint(use_reentrant=config['reentrant_activation_checkpointing'])
+        elif is_selective:
+            sac_level = parse_selective_checkpoint_level(activation_checkpointing)
+            checkpoint_func = make_selective_checkpoint(
+                use_reentrant=config['reentrant_activation_checkpointing'],
+                level=sac_level,
+            )
         elif activation_checkpointing == 'unsloth':
             checkpoint_func = unsloth_checkpoint
         else:
             raise NotImplementedError(f'activation_checkpointing={activation_checkpointing} is not implemented')
 
         if (
-            activation_checkpointing in (True, 'selective')
+            (activation_checkpointing is True or is_selective)
             and not config['reentrant_activation_checkpointing']
             and not config.get('blocks_to_swap', 0)
         ):
-            from utils.sac import wrap_layers_with_checkpointing
             wrap_layers_with_checkpointing(
                 layers,
                 model.checkpointable_layers,
