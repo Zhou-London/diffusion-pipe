@@ -268,7 +268,6 @@ def clip_grad_norm_(parameters, max_norm, norm_type=2, mpu=None, precomputed_nor
     return total_norm
 
 
-# Caches the trainable parameters of the engine.
 def trainable_parameters(engine):
     if not hasattr(engine, '_trainable_parameters'):
         engine._trainable_parameters = [p for p in engine.module.parameters() if p.requires_grad]
@@ -283,7 +282,6 @@ def zero_grad(self):
 def exec_reduce_grads(self):
     if self.mpu.get_data_parallel_world_size() > 1:
         return PipelineEngine._exec_reduce_grads(self)
-    # Fills in a zero grad for every trainable parameter that didn't get one, so the optimizer still steps it.
     for p in trainable_parameters(self):
         if p.grad is None:
             p.grad = torch.zeros_like(p)
@@ -476,10 +474,7 @@ def apply_patches():
         precomputed_norm=getattr(self, '_loralake_total_grad_norm', None),
     )
 
-    # Clears grads without walking the module tree.
     deepspeed.runtime.engine.DeepSpeedEngine.zero_grad = zero_grad
-
-    # Skips the gradient all_reduce when only one data parallel rank.
     PipelineEngine._INSTRUCTION_MAP[ReduceGrads] = exec_reduce_grads
 
     # Fix pipeline_stages > 2 hanging before the first step (#511): the pooled recv buffers must be

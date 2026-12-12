@@ -287,15 +287,15 @@ class CosmosPredict2Pipeline(BasePipeline):
         'TransformerBlock',  # LLM adapter
     ]
 
+    def _skip_llm_adapter_lora(self, adapter_config=None) -> bool:
+        base_lr = self.config.get('optimizer', {}).get('lr', None)
+        adapter_cfg = adapter_config if adapter_config is not None else self.config.get('adapter', {})
+        return self.model_config.get('llm_adapter_lr', base_lr) == 0 and not adapter_cfg.get('init_from_existing')
+
     def __init__(self, config):
         self.config = config
         self.model_config = self.config['model']
-        base_lr = self.config.get('optimizer', {}).get('lr', None)
-        if (
-            self.model_config.get('llm_adapter_lr', base_lr) == 0
-            and not self.config.get('adapter', {}).get('init_from_existing')
-        ):
-            # Avoid attaching 42 dead zero-output LoRA modules to frozen LLMAdapter
+        if self._skip_llm_adapter_lora():
             self.adapter_target_modules = ['Block']
         self.offloader = ModelOffloader('dummy', [], 0, 0, True, torch.device('cuda'), False, debug=False)
         dtype = self.model_config['dtype']
@@ -419,19 +419,13 @@ class CosmosPredict2Pipeline(BasePipeline):
             p.original_name = name
 
     def configure_adapter(self, adapter_config):
-        base_lr = self.config.get('optimizer', {}).get('lr', None)
-        if (
-            self.model_config.get('llm_adapter_lr', base_lr) == 0
-            and not adapter_config.get('init_from_existing')
-        ):
-            # Explicitly exclude `llm_adapter` because PEFT suffix-matches `blocks.0.self_attn.q_proj`
-            # against `llm_adapter.blocks.0.self_attn.q_proj` unless excluded!
+        if self._skip_llm_adapter_lora(adapter_config):
+            # PEFT suffix-matches `blocks.0.self_attn.q_proj` against `llm_adapter.*` unless excluded.
             excl = list(adapter_config.get('exclude_modules') or ())
             if 'llm_adapter' not in excl:
                 excl.append('llm_adapter')
             adapter_config = {**adapter_config, 'exclude_modules': excl}
         super().configure_adapter(adapter_config)
-        # Freeze zero-lr parameter groups immediately so to_layers() and torch.compile() see exact requires_grad flags
         base_lr = self.config.get('optimizer', {}).get('lr', None)
         group_lrs = (
             ('llm_adapter', self.model_config.get('llm_adapter_lr', base_lr)),
@@ -569,22 +563,16 @@ class CosmosPredict2Pipeline(BasePipeline):
         elif shift := self.model_config.get('shift', None):
             t = (t * shift) / (1 + (shift - 1) * t)
 
-        # On single-stage CUDA runs, transfer compact bf16 latents asynchronously before upcasting to fp32
-        # and sample Gaussian noise on GPU (4x less PCIe DMA, zero CPU Box-Muller RNG overhead).
-        # Keep 1D `t` on CPU so BatchRecorder can read `t.tolist()` without triggering a CUDA stream sync.
-        use_cuda_latents = (
-            int(self.config.get('pipeline_stages', 1)) == 1
-            and torch.cuda.is_available()
-        )
-        if use_cuda_latents:
+        # Transfer bf16 latents asynchronously on single-stage CUDA; keep 1D `t` on CPU to avoid CUDA sync in logging.
+        if int(self.config.get('pipeline_stages', 1)) == 1 and torch.cuda.is_available():
             latents = raw_latents.to(device='cuda', non_blocking=True).float()
             t_expanded = t.to(device=latents.device, non_blocking=True).view(-1, 1, 1, 1, 1)
             t_feature = t.view(-1, 1)
         else:
             latents = raw_latents.float()
-            t = t.to(latents.device)
-            t_expanded = t.view(-1, 1, 1, 1, 1)
-            t_feature = t.view(-1, 1)
+            t_device = t.to(latents.device)
+            t_expanded = t_device.view(-1, 1, 1, 1, 1)
+            t_feature = t_device.view(-1, 1)
 
         noise = torch.randn_like(latents)
         noisy_latents = (1 - t_expanded)*latents + t_expanded*noise

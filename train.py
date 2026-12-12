@@ -974,7 +974,6 @@ if __name__ == '__main__':
     epoch_loss = 0
     num_steps = 0
     empty_cuda_cache()
-    # Freezes everything created so far. Improves garbage collection.
     gc.freeze()
     while True:
         model_engine.reset_activation_shape()

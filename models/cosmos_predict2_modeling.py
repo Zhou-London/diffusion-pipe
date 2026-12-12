@@ -50,11 +50,8 @@ def _rotate_half(x: torch.Tensor, interleaved: bool) -> torch.Tensor:
 
 
 def precompute_rope_cos_sin(freqs_L_1_1_D: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
-    """Precomputes stacked (cos, sin) of shape [2, 1, S, 1, D] in target dtype from [S, 1, 1, D] float32 freqs."""
     freqs_1_L_1_D = freqs_L_1_1_D.transpose(0, 1)
-    cos = torch.cos(freqs_1_L_1_D).to(dtype)
-    sin = torch.sin(freqs_1_L_1_D).to(dtype)
-    return torch.stack((cos, sin), dim=0).contiguous()
+    return torch.stack((torch.cos(freqs_1_L_1_D).to(dtype), torch.sin(freqs_1_L_1_D).to(dtype)), dim=0).contiguous()
 
 
 def _apply_rotary_pos_emb_base(
@@ -101,7 +98,6 @@ def _apply_rotary_pos_emb_base(
             sin_ = sin_.to(t.dtype)
     else:
         if freqs.ndim == 5:
-            # Fallback if start_positions is ever passed with 5D tensor: not expected, require 4D freqs
             raise ValueError("Precomputed 5D RoPE cos/sin does not support start_positions.")
         max_seq_len = freqs.shape[0]
         if start_positions is not None:
@@ -1074,7 +1070,6 @@ class Block(nn.Module):
             mod_cross = self.adaln_modulation_cross_attn(emb_B_T_D)
             mod_mlp = self.adaln_modulation_mlp(emb_B_T_D)
 
-        # Reshape (B, T, 3*D) -> (B, T, 1, 1, 3*D) once per branch before chunking
         shift_self_attn_B_T_1_1_D, scale_self_attn_B_T_1_1_D, gate_self_attn_B_T_1_1_D = (
             mod_self.unsqueeze(2).unsqueeze(2).chunk(3, dim=-1)
         )
@@ -1089,7 +1084,6 @@ class Block(nn.Module):
         S = T * H * W
 
         def _fn(_x_B_T_H_W_D, _norm_layer, _scale_B_T_1_1_D, _shift_B_T_1_1_D):
-            # Casts the result back to the input dtype once.
             return (_norm_layer(_x_B_T_H_W_D) * (1 + _scale_B_T_1_1_D) + _shift_B_T_1_1_D).to(_x_B_T_H_W_D.dtype)
 
         normalized_x_B_T_H_W_D = _fn(

@@ -82,15 +82,11 @@ def is_selective_checkpointing(mode: object) -> bool:
 
 
 def _should_save_heavy_gemm(k: int, n: int) -> bool:
-    # Depend strictly on static weight dimensions `(k, n)` so TorchDynamo never adds symbolic `m` guards.
-    # 1. Never save low-rank LoRA / AdaLN bottleneck projections (`min(k, n) < 512`).
+    # Depend only on static weight dims (k, n) to avoid symbolic m guards in TorchDynamo.
     if k < MIN_HEAVY_GEMM_DIM or n < MIN_HEAVY_GEMM_DIM:
         return False
-    # 2. Never save the massive MLP expansion (`n > 3*k`, i.e. `[M, D] @ [D, 4*D]`, ~7.2 GB across 28 blocks);
-    #    keep fused QKV (`n = 3*k`), square projections, Cross-Attn KV, and `mlp.layer2` (`[M, 4*D] @ [4*D, D]`) saved.
-    if k >= 1536 and n > 3 * k:
-        return False
-    return True
+    # Recompute MLP expansion ([M, D] @ [D, 4*D]); save QKV, square projections, and mlp.layer2.
+    return not (k >= 1536 and n > 3 * k)
 
 
 def _extract_gemm_kn(op: object, args: tuple[object, ...]) -> tuple[int, int] | None:
@@ -246,12 +242,7 @@ def wrap_layers_with_checkpointing(
     checkpoint_func,
     interval: int = 1,
 ) -> None:
-    """Wraps matching layers' forward inside nn.Module BEFORE torch.compile() runs.
-
-    Wrapping inside forward (rather than outside compiled modules in DeepSpeed PipelineModule)
-    lets TorchDynamo compile each block once instead of twice and lets AOTAutograd fuse
-    Selective Activation Checkpointing policies directly into the compiled graph.
-    """
+    # Wrap inside forward before torch.compile so TorchDynamo compiles each block once with SAC fused in.
     names = set(checkpointable_layer_names)
     step = max(int(interval), 1)
     seen = 0
